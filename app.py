@@ -75,9 +75,9 @@ there when I needed one.
 
 ### How to read the forecast
 
-**Departures** are the bikes the model expects people to take from a station. The site
-shows a likely range, which covers about 8 in 10 outcomes, along with the average. For
-example, an average of 2.4 departures in an hour comes with a likely range of 0 to 5.
+**Expected departures** is the average number of bikes the model expects people to take
+from a station. Below each average is a likely range, which covers about 8 in 10 outcomes.
+For example, an average of 2.4 departures in an hour comes with a likely range of 0 to 5.
 
 **Bikes available now** comes from Divvy's live feed and updates about once a minute.
 
@@ -259,6 +259,7 @@ def get_live_status(stations):
             "ebikes": int(row.get("num_ebikes_available", 0) or 0),
             "docks": int(row.get("num_docks_available", 0) or 0),
             "renting": bool(row.get("is_renting", 1)),
+            "fetched_at": pd.Timestamp.now(tz=TZ),
         })
     return pd.DataFrame(rows)
 
@@ -445,7 +446,7 @@ if preds.empty:
 try:
     live = get_live_status(stations)
 except Exception:
-    live = pd.DataFrame(columns=["campus_station", "bikes", "ebikes", "docks", "renting"])
+    live = pd.DataFrame(columns=["campus_station", "bikes", "ebikes", "docks", "renting", "fetched_at"])
 
 current = preds.iloc[0]
 period = TERM_LABELS.get(current["term_period"], current["term_period"])
@@ -459,7 +460,10 @@ tab_forecast, tab_map, tab_about = st.tabs(["Forecast", "Map", "How it works"])
 
 # ---- Forecast tab ----
 with tab_forecast:
-    station = st.selectbox("Choose a station", station_names)
+    saved = st.query_params.get("station")
+    station = st.selectbox("Choose a station", station_names,
+                           index=station_names.index(saved) if saved in station_names else 0)
+    st.query_params["station"] = station
     window = st.radio("Show the next", ["12 hours", "24 hours", "48 hours"],
                       index=1, horizontal=True)
     n_hours = int(window.split()[0])
@@ -470,20 +474,23 @@ with tab_forecast:
     lv = live[live["campus_station"] == station]
     bikes = int(lv["bikes"].iloc[0]) if len(lv) else None
 
-    c1, c2, c3 = st.columns(3)
-    if bikes is not None:
-        c1.metric("Bikes available now", bikes,
-                  help=f"Includes {int(lv['ebikes'].iloc[0])} e-bikes. Live from Divvy.")
-    else:
-        c1.metric("Bikes available now", "n/a", help="Live data is unavailable right now.")
     next_1, next_6 = sp["pred"].iloc[0], sp["pred"].iloc[:6].sum()
     (lo_1, lo_6), (hi_1, hi_6) = likely_range([next_1, next_6])
-    c2.metric("Departures, next hour", range_text(lo_1, hi_1),
-              help=f"Likely range. Average forecast: {next_1:.1f}.")
-    c3.metric("Departures, next 6 hours", range_text(lo_6, hi_6),
-              help=f"Likely range. Average forecast: {next_6:.0f}.")
-    st.caption(f"Likely ranges cover about 8 in 10 outcomes. Average forecasts: {next_1:.1f} "
-               f"in the next hour and {next_6:.0f} in the next 6 hours.")
+
+    c1, c2, c3 = st.columns(3)
+    if bikes is not None:
+        c1.metric("Bikes available now", bikes)
+        n_e, n_d = int(lv["ebikes"].iloc[0]), int(lv["docks"].iloc[0])
+        c1.caption(f"{n_e} e-bike{'' if n_e == 1 else 's'}, {n_d} open dock{'' if n_d == 1 else 's'}. "
+                   f"Live as of {lv['fetched_at'].iloc[0]:%-I:%M %p}.")
+    else:
+        c1.metric("Bikes available now", "n/a")
+        c1.caption("Live data is unavailable right now.")
+    c2.metric("Expected departures, next hour", f"{next_1:.1f}")
+    c2.caption(f"Likely {range_text(lo_1, hi_1)}")
+    c3.metric("Expected departures, next 6 hours", f"{next_6:.0f}")
+    c3.caption(f"Likely {range_text(lo_6, hi_6)}")
+    st.caption("Expected values are averages. Likely ranges cover about 8 in 10 outcomes.")
 
     peak = sp_window.loc[sp_window["pred"].idxmax()]
     st.write(f"Busiest hour in the next {n_hours} hours: **{peak['hour']:%A %-I %p}**, "
@@ -538,7 +545,8 @@ with tab_map:
                          f"{int(r['docks'])} open docks")
         lo, hi = likely_range(r["pred"])
         label = (f"<b>{r['campus_station']}</b><br>{bikes_txt}"
-                 f"<br>Likely departures next hour: {range_text(lo[0], hi[0])}")
+                 f"<br>Expected departures next hour: {r['pred']:.1f} "
+                 f"(likely {range_text(lo[0], hi[0])})")
         folium.CircleMarker(
             [r["lat"], r["lng"]], radius=6 + 3 * min(r["pred"], 6),
             color=color, fill=True, fill_opacity=0.8,
@@ -547,7 +555,7 @@ with tab_map:
     st_folium(m, height=450, use_container_width=True, returned_objects=[])
     st.caption("Tap or hover over a station for details. Color shows bikes available now "
                "(green 3 or more, orange 1 to 2, red none). Size shows expected departures "
-               "in the next hour.")
+               "in the next hour, on average.")
 
 # ---- How it works tab ----
 with tab_about:
