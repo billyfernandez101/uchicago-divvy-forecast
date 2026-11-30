@@ -1,0 +1,48 @@
+name: Save daily forecast
+
+on:
+  schedule:
+    - cron: "0 12 * * *"      # once a day at 12:00 UTC (6 AM in Chicago in winter, 7 AM in summer)
+  workflow_dispatch:          # adds a "Run workflow" button for manual runs
+
+permissions:
+  contents: write
+
+concurrency:
+  group: data-branch          # shares the lock with the status logger
+  cancel-in-progress: false
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the code (main branch)
+        uses: actions/checkout@v4
+
+      - name: Check out the data branch
+        uses: actions/checkout@v4
+        with:
+          ref: data
+          path: databranch
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: pip install requests pandas numpy lightgbm
+
+      - name: Save the next 48 hours of forecasts
+        run: python save_forecast.py --out databranch
+
+      - name: Save to the data branch
+        working-directory: databranch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add forecasts
+          if git diff --cached --quiet; then echo "Nothing new to save"; exit 0; fi
+          git commit -m "Forecast $(date -u +'%Y-%m-%d') UTC"
+          git push
