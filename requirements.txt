@@ -7,3 +7,4 @@ altair
 folium
 streamlit-folium
 tabulate
+scipy

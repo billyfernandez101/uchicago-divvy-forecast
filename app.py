@@ -16,6 +16,7 @@ import pandas as pd
 import requests
 import streamlit as st
 from requests.adapters import HTTPAdapter
+from scipy.stats import nbinom
 from streamlit_folium import st_folium
 from urllib3.util.retry import Retry
 
@@ -26,6 +27,9 @@ TZ = "America/Chicago"
 GBFS_ROOT = "https://gbfs.lyft.com/gbfs/2.3/chi/gbfs.json"
 FORECAST_HOURS = 48
 AVAILABILITY_HOURS = 12
+DISPERSION = 1.64          # variance / mean, estimated in the Poisson regression
+RANGE_LOW, RANGE_HIGH = 0.1, 0.9   # likely ranges cover about 8 in 10 outcomes
+ALT_MIN_BIKES = 3          # a nearby station must have at least this many bikes to suggest it
 MAROON = "#800000"
 
 TERM_LABELS = {
@@ -71,16 +75,27 @@ there when I needed one.
 
 ### How to read the forecast
 
-**Expected departures** is the number of bikes the model expects people to take from a
-station during that hour. It's an average, so a forecast of 2.4 means you'd usually see
-2 or 3 bikes taken out, sometimes more and sometimes fewer.
+**Departures** are the bikes the model expects people to take from a station. The site
+shows a likely range, which covers about 8 in 10 outcomes, along with the average. For
+example, an average of 2.4 departures in an hour comes with a likely range of 0 to 5.
 
 **Bikes available now** comes from Divvy's live feed and updates about once a minute.
 
-**Bikes left if none are returned** starts from the live count and subtracts the expected
-departures hour by hour. It's a worst case. People return bikes all day, especially at
-busy stations, so the real number is usually higher. If this line stays above zero, you
-can be fairly confident a bike will be there.
+**Bikes left if none are returned** starts from the live count and subtracts departures
+hour by hour. The line is the expected path and the shaded area is the likely range. It's
+a worst case: people return bikes all day, especially at busy stations, so the real number
+is usually higher. If the shaded area stays above zero, you can be fairly confident a bike
+will be there.
+
+**Nearby station.** When a station looks likely to run short, the site names the closest
+campus station that has at least 3 bikes right now, with a rough walking time based on
+straight-line distance.
+
+**Where the ranges come from.** Hourly demand varies more than the simplest statistical
+model for counts assumes: in the regression behind this project, the variance was about
+1.64 times the average. The ranges use a distribution with that much spread. Ranges for
+several hours, or for all of campus combined, are probably somewhat too narrow, because
+busy hours tend to come together.
 
 ### How a forecast is made
 
@@ -306,48 +321,91 @@ def describe_weather(code):
     return ""
 
 
+def likely_range(mean):
+    """Likely range (10th to 90th percentile) for a forecast average, using a negative
+    binomial distribution whose variance is DISPERSION times its mean. Sums of forecasts
+    are handled by passing the summed average."""
+    mean = np.maximum(np.atleast_1d(np.asarray(mean, dtype=float)), 1e-9)
+    n, p = mean / (DISPERSION - 1), 1 / DISPERSION
+    return (nbinom.ppf(RANGE_LOW, n, p).astype(int), nbinom.ppf(RANGE_HIGH, n, p).astype(int))
+
+
+def range_text(lo, hi):
+    return f"{lo}" if lo == hi else f"{lo} to {hi}"
+
+
 def project_bikes(bikes_now, station_preds, hours=AVAILABILITY_HOURS):
-    """Worst case: start from the live count and subtract expected departures,
-    assuming no bikes are returned. Only the rest of the current hour counts."""
+    """Worst case: start from the live count and subtract departures, assuming no bikes
+    are returned. Only the rest of the current hour counts."""
     now = pd.Timestamp.now(tz=TZ).tz_localize(None)
     sp = station_preds.iloc[:hours]
     share_of_hour = np.ones(len(sp))
     share_of_hour[0] = 1 - now.minute / 60
-    left = bikes_now - np.cumsum(sp["pred"].values * share_of_hour)
+    cum = np.cumsum(sp["pred"].values * share_of_hour)
+    lo_dep, hi_dep = likely_range(cum)
     times = [now] + list(sp["hour"] + pd.Timedelta(hours=1))
-    bikes = [bikes_now] + list(np.maximum(np.floor(left), 0))
-    return pd.DataFrame({"time": times, "bikes": bikes})
+    df = pd.DataFrame({
+        "time": times,
+        "bikes": [bikes_now] + list(np.maximum(np.floor(bikes_now - cum), 0)),
+        "low": [bikes_now] + list(np.maximum(bikes_now - hi_dep, 0)),
+        "high": [bikes_now] + list(np.maximum(bikes_now - lo_dep, 0)),
+    })
+    df["range"] = [range_text(int(a), int(b)) for a, b in zip(df["low"], df["high"])]
+    return df
+
+
+def nearby_alternative(station, live, stations):
+    """Closest other campus station with at least ALT_MIN_BIKES bikes right now."""
+    if live.empty:
+        return None
+    here = stations.set_index("campus_station").loc[station]
+    cand = stations.merge(live, on="campus_station")
+    cand = cand[(cand["campus_station"] != station) & (cand["bikes"] >= ALT_MIN_BIKES)
+                & cand["renting"].astype(bool)]
+    if cand.empty:
+        return None
+    cand = cand.assign(dist=distance_m(here["lat"], here["lng"], cand["lat"].values,
+                                       cand["lng"].values)).sort_values("dist")
+    best = cand.iloc[0]
+    walk_min = max(1, round(best["dist"] * 1.3 / 80))  # streets add ~30%; ~80 m per minute
+    return {"name": best["campus_station"], "bikes": int(best["bikes"]),
+            "meters": int(round(best["dist"], -1)), "minutes": walk_min}
 
 
 TIME_AXIS = alt.Axis(format="%a %-I %p", labelAngle=0, labelOverlap="greedy", grid=False)
 
 
 def departures_chart(df):
-    return (alt.Chart(df)
-            .mark_bar(color=MAROON)
-            .encode(
-                x=alt.X("hour:T", title=None, axis=TIME_AXIS),
-                y=alt.Y("pred:Q", title="Expected departures"),
-                tooltip=[
-                    alt.Tooltip("hour:T", title="Hour", format="%a %b %-d, %-I %p"),
-                    alt.Tooltip("pred:Q", title="Expected departures", format=".1f"),
-                    alt.Tooltip("temp_f:Q", title="Temperature (°F)", format=".0f"),
-                    alt.Tooltip("precip_in:Q", title="Rain (in)", format=".2f"),
-                ])
-            .properties(height=230))
+    df = df.copy()
+    df["low"], df["high"] = likely_range(df["pred"].values)
+    df["range"] = [range_text(a, b) for a, b in zip(df["low"], df["high"])]
+    tooltip = [
+        alt.Tooltip("hour:T", title="Hour", format="%a %b %-d, %-I %p"),
+        alt.Tooltip("pred:Q", title="Average departures", format=".1f"),
+        alt.Tooltip("range:N", title="Likely range"),
+        alt.Tooltip("temp_f:Q", title="Temperature (°F)", format=".0f"),
+        alt.Tooltip("precip_in:Q", title="Rain (in)", format=".2f"),
+    ]
+    base = alt.Chart(df).encode(x=alt.X("hour:T", title=None, axis=TIME_AXIS))
+    bars = base.mark_bar(color=MAROON, opacity=0.85).encode(
+        y=alt.Y("pred:Q", title="Departures"), tooltip=tooltip)
+    ranges = base.mark_rule(color="#8c8c8c", strokeWidth=1.5).encode(
+        y="low:Q", y2="high:Q", tooltip=tooltip)
+    return (bars + ranges).properties(height=230)
 
 
 def availability_chart(df):
-    return (alt.Chart(df)
-            .mark_line(color=MAROON, point=alt.OverlayMarkDef(color=MAROON, size=35))
-            .encode(
-                x=alt.X("time:T", title=None, axis=TIME_AXIS),
-                y=alt.Y("bikes:Q", title="Bikes", scale=alt.Scale(domainMin=0)),
-                tooltip=[
-                    alt.Tooltip("time:T", title="Time", format="%a %-I:%M %p"),
-                    alt.Tooltip("bikes:Q", title="Bikes left (worst case)", format=".0f"),
-                ])
-            .properties(height=210))
+    tooltip = [
+        alt.Tooltip("time:T", title="Time", format="%a %-I:%M %p"),
+        alt.Tooltip("bikes:Q", title="Expected bikes left", format=".0f"),
+        alt.Tooltip("range:N", title="Likely range"),
+    ]
+    base = alt.Chart(df).encode(x=alt.X("time:T", title=None, axis=TIME_AXIS))
+    band = base.mark_area(color=MAROON, opacity=0.15).encode(
+        y=alt.Y("low:Q", title="Bikes", scale=alt.Scale(domainMin=0)), y2="high:Q", tooltip=tooltip)
+    line = base.mark_line(color=MAROON, point=alt.OverlayMarkDef(color=MAROON, size=35)).encode(
+        y="bikes:Q", tooltip=tooltip)
+    return (band + line).properties(height=210)
 
 
 # ---------------------------------------------------------------------------
@@ -418,27 +476,42 @@ with tab_forecast:
                   help=f"Includes {int(lv['ebikes'].iloc[0])} e-bikes. Live from Divvy.")
     else:
         c1.metric("Bikes available now", "n/a", help="Live data is unavailable right now.")
-    c2.metric("Expected departures, next hour", f"{sp['pred'].iloc[0]:.1f}")
-    c3.metric("Expected departures, next 6 hours", f"{sp['pred'].iloc[:6].sum():.0f}")
+    next_1, next_6 = sp["pred"].iloc[0], sp["pred"].iloc[:6].sum()
+    (lo_1, lo_6), (hi_1, hi_6) = likely_range([next_1, next_6])
+    c2.metric("Departures, next hour", range_text(lo_1, hi_1),
+              help=f"Likely range. Average forecast: {next_1:.1f}.")
+    c3.metric("Departures, next 6 hours", range_text(lo_6, hi_6),
+              help=f"Likely range. Average forecast: {next_6:.0f}.")
+    st.caption(f"Likely ranges cover about 8 in 10 outcomes. Average forecasts: {next_1:.1f} "
+               f"in the next hour and {next_6:.0f} in the next 6 hours.")
 
     peak = sp_window.loc[sp_window["pred"].idxmax()]
     st.write(f"Busiest hour in the next {n_hours} hours: **{peak['hour']:%A %-I %p}**, "
              f"with about {peak['pred']:.1f} expected departures.")
 
-    if bikes is not None and bikes < sp["pred"].iloc[0]:
-        st.warning("Bikes may run short here in the next hour. This doesn't account for "
-                   "bikes being returned, so treat it as a rough guide.")
+    if bikes is not None and (bikes == 0 or bikes < hi_1):
+        msg = ("There are no bikes here right now." if bikes == 0 else
+               "Bikes may run short here in the next hour. This doesn't account for bikes "
+               "being returned, so treat it as a rough guide.")
+        alt_station = nearby_alternative(station, live, stations)
+        if alt_station:
+            msg += (f" The nearest alternative is **{alt_station['name']}**, about a "
+                    f"{alt_station['minutes']}-minute walk ({alt_station['meters']} m), with "
+                    f"{alt_station['bikes']} bikes now.")
+        st.warning(msg)
 
     st.subheader("Bikes left if none are returned")
     if bikes is not None:
         st.altair_chart(availability_chart(project_bikes(bikes, sp)), width="stretch")
-        st.caption(f"A worst case for the next {AVAILABILITY_HOURS} hours: today's live count "
-                   "minus expected departures. Returns usually keep the real number higher.")
+        st.caption(f"A worst case for the next {AVAILABILITY_HOURS} hours: the live count minus "
+                   "departures, assuming no bikes are returned. The line is the expected path and "
+                   "the shaded area is the likely range. Returns usually keep the real number higher.")
     else:
         st.caption("Live bike counts are unavailable right now, so this chart can't be shown.")
 
-    st.subheader("Expected departures by hour")
+    st.subheader("Departures by hour")
     st.altair_chart(departures_chart(sp_window), width="stretch")
+    st.caption("Bars show the average forecast; gray lines show the likely range.")
 
     st.subheader("All campus stations combined")
     campus = (preds.groupby("hour", as_index=False)
@@ -463,8 +536,9 @@ with tab_map:
             color = "red" if r["bikes"] == 0 else "orange" if r["bikes"] <= 2 else "green"
             bikes_txt = (f"{int(r['bikes'])} bikes ({int(r['ebikes'])} e-bikes), "
                          f"{int(r['docks'])} open docks")
+        lo, hi = likely_range(r["pred"])
         label = (f"<b>{r['campus_station']}</b><br>{bikes_txt}"
-                 f"<br>Expected departures next hour: {r['pred']:.1f}")
+                 f"<br>Likely departures next hour: {range_text(lo[0], hi[0])}")
         folium.CircleMarker(
             [r["lat"], r["lng"]], radius=6 + 3 * min(r["pred"], 6),
             color=color, fill=True, fill_opacity=0.8,
