@@ -307,6 +307,13 @@ def make_predictions(model, meta, cal, weather, station_names):
 # ---------------------------------------------------------------------------
 # Display helpers
 # ---------------------------------------------------------------------------
+def thanksgiving_weeks_so_far(cal, date, week):
+    """The calendar file counts Thanksgiving break as a week of the quarter, but UChicago
+    doesn't. Returns 1 if a Thanksgiving break falls earlier in the current quarter."""
+    window = cal[(cal["date"] > date - pd.Timedelta(days=7 * week)) & (cal["date"] < date)]
+    return int((window["term_period"] == "thanksgiving").any())
+
+
 def describe_weather(code):
     """Plain-English description of an Open-Meteo weather code."""
     code = int(code)
@@ -462,7 +469,10 @@ except Exception:
 current = preds.iloc[0]
 period = TERM_LABELS.get(current["term_period"], current["term_period"])
 if current["term_period"] == "instruction" and current["week_of_quarter"] > 0:
-    period += f", week {current['week_of_quarter']}"
+    week = int(current["week_of_quarter"])
+    if meta.get("week_numbering") != "excludes_thanksgiving":
+        week -= thanksgiving_weeks_so_far(cal, current["date"], week)
+    period += f", week {week}"
 conditions = describe_weather(current["weather_code"])
 weather_now = f"{current['temp_f']:.0f}°F" + (f", {conditions}" if conditions else "")
 st.caption(f"Academic calendar: {period}  ·  Weather now: {weather_now}")
