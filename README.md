@@ -2,7 +2,7 @@
 
 Hourly forecasts of bike-share demand at the nine Divvy stations on the University of Chicago campus, based on the weather forecast and the academic calendar.
 
-**[Live site](https://your-app-name.streamlit.app)** · **[Research paper](link-to-paper)**
+**[Live site](https://uchicago-divvy-forecast.streamlit.app/)** · **[Research paper](https://drive.google.com/file/d/1p0od1quLM9PjgpyUnBC2JtJs706KzUH6/view?usp=sharing)**
 
 ## What it does
 
@@ -83,5 +83,8 @@ The academic calendar runs through June 5, 2027. Forecasts stop after that date 
 - Trip data and live station feed: [Divvy](https://divvybikes.com/system-data)
 - Weather: [Open-Meteo](https://open-meteo.com) (CC BY 4.0)
 - Campus boundary: University of Chicago Department of Safety & Security, Clery Act map (March 2024)
+
+##AI Disclosure
+- Built with substantial help from Claude (Anthropic), which wrote much of the code and drafted documentation under my direction. The project's scope, design decisions, and choices are my own.
 
 Not affiliated with Divvy, Lyft, or the University of Chicago.****
