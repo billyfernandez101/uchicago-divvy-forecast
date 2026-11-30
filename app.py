@@ -120,17 +120,20 @@ as the forecast changes.
 
 ### What drives campus demand
 
-Holding weather constant, demand during winter break is about 84% lower than during a
-normal week of classes. Thanksgiving is 72% lower and spring break is 65% lower. Most of
-the drop comes from students leaving campus, not from the cold.
+Holding weather fixed, demand during winter break is 84% lower than during a regular week
+of classes. Thanksgiving is 72% lower and spring break is 65% lower. Because the comparison
+holds weather fixed, most of the winter drop comes from students leaving campus, not from
+the cold.
 
-Rain cuts demand by about 28%, and so does snow. Demand rises with temperature until about
-90°F (feels-like) and then levels off. Weeks 9 and 10 of the quarter are about 12% slower
-than earlier weeks even after accounting for weather, and finals week is about 24% slower.
+Rain and snow each cut demand by about 28%. Demand rises with temperature up to about 89°F
+(feels-like). Weeks 9 and later of the quarter are about 12.5% slower than earlier weeks,
+and finals week is about 24% slower, even after accounting for weather.
 
-O-Week is busier than summer quarter despite having a much smaller population on campus,
-which suggests new students ride a lot. With only three O-Weeks in the data, that's
-suggestive rather than proven.
+O-Week is the busiest period in the raw data, but much of that is warm September weather.
+Holding weather fixed, O-Week is about 65% busier than summer quarter, when a similar
+year-round population of graduate students and staff is on campus, which suggests that
+first-year students add a lot of riding. With only three O-Weeks in the data, how O-Week
+compares with regular classes is still uncertain.
 
 ### Testing the model
 
@@ -146,13 +149,18 @@ RMSE weighs big misses more heavily. Poisson deviance is a standard accuracy mea
 count data.
 
 LightGBM beat the standard Poisson regression by about 10%. When I let the regression give
-each station its own hour-by-hour pattern, the gap fell by half, so most of what machine
-learning added came from that one pattern. Its remaining edge is mostly in summer and in
-rare parts of the calendar.
+each station its own hour-by-hour pattern, the gap fell by half, so about half of what
+machine learning added came from that one pattern. Its remaining edge is mostly in summer
+and in rare parts of the calendar.
+
+Added up to daily campus totals, LightGBM's forecasts had a correlation of 0.94 with actual
+trips, and a typical day's total was off by about 14%. At that level the regression was
+very slightly more accurate. Both models forecast 2 to 4% too few trips over those six
+months, because demand in 2026 ran above the average of earlier years.
 
 Standard errors in the regression are clustered by day, since all stations share the same
-weather and campus events on a given day. That made the confidence intervals several times
-wider than the default ones.
+weather and campus events on a given day. That made the confidence intervals about five
+times wider than the default ones.
 
 ### Limitations
 
@@ -160,6 +168,9 @@ wider than the default ones.
   station will have later. The "bikes left" chart is a worst case for that reason.
 - The data only shows trips that happened. When a station is empty, demand gets undercounted.
 - Forecasts for a single station are noisier than the campus-wide total.
+- Accuracy was measured with the weather that actually occurred, so live forecasts, which
+  rely on weather forecasts, will be somewhat less accurate.
+- The model has no year-to-year trend, so it can lag behind shifts in overall demand.
 - The academic calendar runs through {calendar_through}. After that, forecasts stop until
   new registrar dates are added.
 
@@ -559,6 +570,10 @@ with tab_map:
 
 # ---- How it works tab ----
 with tab_about:
+    paper = APP_DIR / "paper.pdf"
+    if paper.exists():
+        st.download_button("Read the full research paper (PDF)", data=paper.read_bytes(),
+                           file_name="campus_divvy_research_paper.pdf", mime="application/pdf")
     st.markdown(ABOUT_PART_1)
     results = pd.DataFrame(meta["test_results"]).T.round(3)
     results.index.name = "Model"
